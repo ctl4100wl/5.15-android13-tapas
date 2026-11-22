@@ -13,6 +13,10 @@
 #include <linux/dcache.h>
 #include <linux/hashtable.h>
 #include "kernel_compat.h"
+#if IS_BUILTIN(CONFIG_BLK_DEV_DM)
+#include <linux/device-mapper.h>
+#include <uapi/linux/dm-ioctl.h>
+#endif
 
 #define BB_ENFORCING 1
 
@@ -228,6 +232,72 @@ out:
 #endif
 }
 
+/*
+ * DSU (Dynamic System Updates): gsid writes the images into dm devices it
+ * builds on top of files in /data (userdata_gsi, system_gsi, ...).
+ * Allow exactly that: the u:r:gsid:s0 domain writing to a dm device whose
+ * name ends in "_gsi". Not cached in allowed_devs, the cache is domain-blind.
+ */
+#define BB_GSID_DOMAIN "u:r:gsid:s0"
+#define BB_GSI_SUFFIX "_gsi"
+
+static bool current_domain_is_gsid(void)
+{
+#ifdef CONFIG_SECURITY_SELINUX
+	u32 sid = 0;
+	char *ctx = NULL;
+	u32 len = 0;
+	bool ok = false;
+
+#if BB_ANTI_SPOOF_NO_TRUST_PERMISSIVE_ONCE
+	if (unlikely(bbg_recently_permissive)) return false;
+#endif
+
+	security_cred_getsecid_compat(current_cred(), &sid);
+	if (!sid) return false;
+	if (security_secid_to_secctx(sid, &ctx, &len)) return false;
+	if (ctx && len) {
+		/* len may or may not count the trailing NUL */
+		u32 n = (ctx[len - 1] == '\0') ? len - 1 : len;
+		ok = n == strlen(BB_GSID_DOMAIN) &&
+		     !memcmp(ctx, BB_GSID_DOMAIN, n);
+	}
+	security_release_secctx(ctx, len);
+	return ok;
+#else
+	return false;
+#endif
+}
+
+static bool is_gsi_dm_device(dev_t dev)
+{
+#if IS_BUILTIN(CONFIG_BLK_DEV_DM)
+	struct mapped_device *md;
+	char *name;
+	size_t n, sl = strlen(BB_GSI_SUFFIX);
+	bool ok = false;
+
+	md = dm_get_md(dev);
+	if (!md) return false;
+
+	name = kzalloc(DM_NAME_LEN, GFP_KERNEL);
+	if (name && !dm_copy_name_and_uuid(md, name, NULL)) {
+		n = strnlen(name, DM_NAME_LEN);
+		ok = n > sl && !strcmp(name + n - sl, BB_GSI_SUFFIX);
+	}
+	kfree(name);
+	dm_put(md);
+	return ok;
+#else
+	return false;
+#endif
+}
+
+static bool gsid_writes_gsi_dm(dev_t dev)
+{
+	return current_domain_is_gsid() && is_gsi_dm_device(dev);
+}
+
 static const char *bbg_file_path(struct file *file, char *buf, int buflen)
 {
 	char *p;
@@ -316,6 +386,9 @@ static int bb_file_permission(struct file *file, int mask)
 	if (allow_has(inode->i_rdev) || reverse_allow_match_and_cache(inode->i_rdev))
 		return 0;
 
+	if (gsid_writes_gsi_dm(inode->i_rdev))
+		return 0;
+
 	return deny("write to protected partition", file, 0);
 }
 
@@ -361,6 +434,9 @@ static int bb_file_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		return 0;
 
 	if (allow_has(inode->i_rdev) || reverse_allow_match_and_cache(inode->i_rdev))
+		return 0;
+
+	if (gsid_writes_gsi_dm(inode->i_rdev))
 		return 0;
 
 	return deny("destructive ioctl on protected partition", file, cmd);
