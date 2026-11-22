@@ -56,7 +56,10 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends \
-            bc bison flex libssl-dev libelf-dev ccache zip zstd lz4 python3 rsync
+            bc bison flex libssl-dev libelf-dev ccache zip zstd lz4 python3 rsync \
+            dwarves
+          # CONFIG_DEBUG_INFO_BTF needs pahole (kleaf ships it in prebuilts)
+          pahole --version
 
       - name: Add swap (full LTO link needs it)
         if: env.LTO == 'full'
