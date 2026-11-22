@@ -8,5 +8,6 @@
 	branch = ksun-dev-susfs
 [submodule "BBG"]
 	path = Baseband-guard
-	url = https://github.com/vc-teahouse/Baseband-guard
+	url = https://github.com/ctl4100wl/5.15-android13-tapas
+	branch = bbg-dsu
 	shallow = true
