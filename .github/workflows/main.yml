@@ -2,6 +2,12 @@ name: Build ChicKernel (KSUN+SuSFS UAPI 5)
 
 on:
   workflow_dispatch:
+    inputs:
+      lto:
+        description: "LTO mode (thin = fast CI build, full = same as release defconfig)"
+        type: choice
+        options: [thin, full]
+        default: thin
   push:
     branches:
       - kernel-ksun-susfs
@@ -10,261 +16,146 @@ permissions:
   contents: read
 
 concurrency:
-  group: chickernel-${{ github.ref }}-${{ github.event_name }}
-  cancel-in-progress: false
+  group: chickernel-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CLANG_VERSION: r547379
+  DEFCONFIG: chickernel_defconfig
+  LTO: ${{ inputs.lto || 'thin' }}
+  CCACHE_DIR: /home/runner/.cache/ccache
+  CCACHE_MAXSIZE: 3G
+  CCACHE_COMPRESS: "true"
+  CCACHE_SLOPPINESS: time_macros,include_file_mtime,include_file_ctime
+  CCACHE_BASEDIR: ${{ github.workspace }}
 
 jobs:
   build:
     name: Build ${{ matrix.target }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 360
+    timeout-minutes: 180
 
     strategy:
       fail-fast: false
       matrix:
-        target:
-          - chickernel_ksun_susfs
-
-    env:
-      BAZEL_DISK_CACHE: ${{ github.workspace }}/.bazel-disk-cache
-      BAZEL_OUTPUT_ROOT: /home/runner/.cache/chickernel-bazel-output
-      CCACHE_DIR: /home/runner/.cache/ccache
-      CCACHE_MAXSIZE: 5G
-      CCACHE_COMPRESS: "true"
-      CCACHE_COMPRESSLEVEL: "3"
-      CCACHE_SLOPPINESS: time_macros
-      USE_CCACHE: "0"
+        include:
+          - target: chickernel_ksun_susfs
+            fragment: ksun.susfs.config
+            variant: KSUN-SuSFS
 
     steps:
-      - name: Checkout packaging files
+      # Kernel source = this repo. No repo sync, no AOSP prebuilts, no bazel.
+      - name: Checkout kernel source
         uses: actions/checkout@v4
         with:
+          fetch-depth: 1
+          submodules: false
           persist-credentials: false
 
-      # ============================================================
-      # 1. FREE DISK SPACE
-      # ============================================================
-
-      - name: Free disk space
-        shell: bash
+      - name: Install build dependencies
         run: |
-          sudo rm -rf \
-            /usr/share/dotnet \
-            /usr/local/lib/android \
-            /opt/ghc \
-            /opt/hostedtoolcache/CodeQL
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            bc bison flex libssl-dev libelf-dev ccache zip zstd lz4 python3 rsync
 
-          sudo docker image prune -af || true
-
-          echo "=== Disk space ==="
-          df -h /
-
-      # ============================================================
-      # 2. SWAP
-      # ============================================================
-
-      - name: Add 16GB swap
-        shell: bash
+      - name: Add swap (full LTO link needs it)
+        if: env.LTO == 'full'
         run: |
           sudo swapoff -a || true
-
           sudo fallocate -l 16G /swapfile2
           sudo chmod 600 /swapfile2
           sudo mkswap /swapfile2
           sudo swapon /swapfile2
-
-          echo "=== Memory ==="
           free -h
 
-      # ============================================================
-      # 3. DEPENDENCIES
-      # ============================================================
-
-      - name: Install build dependencies
-        shell: bash
-        run: |
-          sudo apt-get update
-
-          sudo apt-get install -y \
-            git \
-            curl \
-            python3 \
-            ccache \
-            rsync \
-            unzip \
-            zip \
-            zstd \
-            lz4 \
-            libssl-dev \
-            libelf-dev \
-            bc \
-            bison \
-            flex \
-            build-essential
-
-          echo "=== ccache version ==="
-          ccache --version
-
-      # ============================================================
-      # 4. INSTALL REPO
-      # ============================================================
-
-      - name: Install repo
-        shell: bash
-        run: |
-          mkdir -p "$HOME/bin"
-
-          curl -fsSL \
-            https://storage.googleapis.com/git-repo-downloads/repo \
-            -o "$HOME/bin/repo"
-
-          chmod +x "$HOME/bin/repo"
-
-          echo "$HOME/bin" >> "$GITHUB_PATH"
-
-          git config --global user.name ci
-          git config --global user.email ci@localhost
-
-      # ============================================================
-      # 5. SYNC ACK SOURCE
-      # ============================================================
-
-      - name: Sync ACK build environment
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          mkdir -p "$HOME/ack"
-          cd "$HOME/ack"
-
-          curl -fsSL \
-            https://raw.githubusercontent.com/ChicKernel/device_xiaomi_gemstones-kernel/readme/chickernel.xml \
-            -o chickernel.xml
-
-          sed -i \
-            "s#<remote name=\"common-repo\" fetch=\"[^\"]*\"/>#<remote name=\"common-repo\" fetch=\"https://github.com/${GITHUB_REPOSITORY_OWNER}/\"/>#" \
-            chickernel.xml
-
-          sed -i \
-            "s#name=\"device_xiaomi_gemstones-kernel\" remote=\"common-repo\" revision=\"[^\"]*\"#name=\"${GITHUB_REPOSITORY#*/}\" remote=\"common-repo\" revision=\"${GITHUB_REF_NAME}\"#" \
-            chickernel.xml
-
-          repo init \
-            -u https://android.googlesource.com/kernel/manifest \
-            -m "$(pwd)/chickernel.xml" \
-            --depth=1
-
-          repo sync \
-            -c \
-            -j"$(nproc)" \
-            --no-tags \
-            --fetch-submodules
-
-      # ============================================================
-      # 6. FULL KSU HISTORY
-      # ============================================================
-
-      - name: Prepare KSUN+SuSFS UAPI 5
-        shell: bash
-        run: |
-          set -euo pipefail
-          # Use an independent driver clone: repo-managed checkouts need not
-          # have an origin remote or independently usable submodule metadata.
-          driver="$RUNNER_TEMP/chickernel-ksun-susfs"
-          git clone --single-branch --branch ksun-dev-susfs \
-            https://github.com/ctl4100wl/5.15-android13-tapas.git "$driver"
-          git -C "$driver" checkout --detach 715962008d9bc6ced66fc1efd4a61b252bf19284
-          test "$(git -C "$driver" rev-parse --show-toplevel)" = "$driver"
-          mkdir -p "$GITHUB_WORKSPACE/artifacts"
-          python3 "$GITHUB_WORKSPACE/scripts/prepare-ksun-susfs.py" \
-            "$driver" "$GITHUB_WORKSPACE/artifacts/ksun-susfs-uapi5-build.json"
-          destination="$HOME/ack/common/KernelSU-Next-SuSFS"
-          test -d "$destination"
-          test ! -L "$destination"
-          mv "$destination" "$RUNNER_TEMP/original-ksun-susfs"
-          mv "$driver" "$destination"
-
-      # ============================================================
-      # 7. BAZEL CACHE
-      # ============================================================
-
-      - name: Restore Bazel disk cache
-        uses: actions/cache/restore@v4
+      # Only the one clang the kernel pins (build.config.constants), cached across runs
+      - name: Restore clang ${{ env.CLANG_VERSION }}
+        id: clang-cache
+        uses: actions/cache@v4
         with:
-          path: ${{ env.BAZEL_DISK_CACHE }}
-          key: bazel-uapi5-v1-${{ runner.os }}-${{ matrix.target }}-${{ github.sha }}-${{ github.run_id }}
-          restore-keys: |
-            bazel-uapi5-v1-${{ runner.os }}-${{ matrix.target }}-
-            bazel-uapi5-v1-${{ runner.os }}-
+          path: ~/clang
+          key: clang-${{ env.CLANG_VERSION }}
 
-      # ============================================================
-      # 8. CCACHE
-      # ============================================================
+      - name: Download clang ${{ env.CLANG_VERSION }}
+        if: steps.clang-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/clang
+          curl -fsSL --retry 3 \
+            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-${CLANG_VERSION}.tar.gz" \
+            | tar xz -C ~/clang
+
+      - name: Check clang
+        run: |
+          grep -q "CLANG_VERSION=${CLANG_VERSION}" build.config.constants || {
+            echo "::error::build.config.constants does not pin clang-${CLANG_VERSION}, update CLANG_VERSION"; exit 1; }
+          echo "$HOME/clang/bin" >> "$GITHUB_PATH"
+          ~/clang/bin/clang --version | head -1
+
+      # Only the submodule this target needs; vanilla KernelSU-Next is not built here
+      - name: Fetch Baseband-guard
+        run: |
+          sha=$(git ls-tree HEAD Baseband-guard | awk '{print $3}')
+          url=$(git config -f .gitmodules submodule.BBG.url)
+          rm -rf Baseband-guard
+          git init -q Baseband-guard
+          git -C Baseband-guard fetch -q --depth=1 "$url" "$sha"
+          git -C Baseband-guard checkout -q FETCH_HEAD
+
+      # Full history on purpose: KSU_VERSION = 30000 + commit count
+      - name: Prepare KSUN+SuSFS UAPI 5
+        run: |
+          set -euo pipefail
+          driver="$RUNNER_TEMP/chickernel-ksun-susfs"
+          git clone -q --single-branch --branch ksun-dev-susfs \
+            https://github.com/ctl4100wl/5.15-android13-tapas.git "$driver"
+          git -C "$driver" checkout -q --detach 715962008d9bc6ced66fc1efd4a61b252bf19284
+          mkdir -p artifacts
+          python3 scripts/prepare-ksun-susfs.py "$driver" artifacts/ksun-susfs-uapi5-build.json
+          rm -rf KernelSU-Next-SuSFS
+          mv "$driver" KernelSU-Next-SuSFS
 
       - name: Restore ccache
         uses: actions/cache/restore@v4
         with:
           path: ${{ env.CCACHE_DIR }}
-          key: ccache-v1-${{ runner.os }}-${{ matrix.target }}-${{ github.sha }}-${{ github.run_id }}
-          restore-keys: |
-            ccache-v1-${{ runner.os }}-${{ matrix.target }}-
-            ccache-v1-${{ runner.os }}-
+          key: ccache-${{ matrix.target }}-${{ env.LTO }}-${{ github.sha }}
+          restore-keys: ccache-${{ matrix.target }}-${{ env.LTO }}-
 
-      - name: Configure caches
-        shell: bash
-        run: |
-          mkdir -p "$BAZEL_DISK_CACHE"
-          mkdir -p "$BAZEL_OUTPUT_ROOT"
-          mkdir -p "$CCACHE_DIR"
-
-          ccache --set-config=max_size=5G
-          ccache --set-config=compression=true
-
-          ccache --zero-stats
-
-          echo "=== Cache configuration ==="
-          ccache --show-config | grep -E \
-            'cache_dir|max_size|compression' || true
-
-          echo ""
-          echo "Bazel disk cache: $BAZEL_DISK_CACHE"
-          echo "Bazel output root: $BAZEL_OUTPUT_ROOT"
-
-          echo ""
-          echo "Note: ccache requires Bazel compiler integration."
-          echo "Bazel disk cache is enabled independently."
-
-      # ============================================================
-      # 9. BUILD
-      # ============================================================
-
-      - name: Build ${{ matrix.target }}
-        shell: bash
+      - name: Configure
         run: |
           set -euo pipefail
-
-          cd "$HOME/ack"
-
-          echo "========================================"
-          echo " Building: ${{ matrix.target }}"
-          echo "========================================"
-
-          mkdir -p "$GITHUB_WORKSPACE/artifacts"
-          test -s common/fs/exec.c
-          if grep -nE 'ksu_setup_preinit_file|ksu_preinit_handle_post_execveat' common/fs/exec.c; then
-            echo "::error::Stale UAPI 6 preinit hooks remain in fs/exec.c"
-            exit 1
+          test -s fs/exec.c
+          if grep -nE 'ksu_setup_preinit_file|ksu_preinit_handle_post_execveat' fs/exec.c; then
+            echo "::error::Stale UAPI 6 preinit hooks remain in fs/exec.c"; exit 1
           fi
-          tools/bazel \
-            --output_user_root="$BAZEL_OUTPUT_ROOT" \
-            build \
-            --verbose_failures \
-            --disk_cache="$BAZEL_DISK_CACHE" \
-            //common:${{ matrix.target }} 2>&1 | tee "$GITHUB_WORKSPACE/artifacts/kernel-build.log"
+          C=arch/arm64/configs
+          mkdir -p out
+          # same as PRE_DEFCONFIG_CMDS in build.config.gki.aarch64.chickernel.*
+          KCONFIG_CONFIG=out/.config scripts/kconfig/merge_config.sh -m -r \
+            "$C/$DEFCONFIG" "$C/chickernel-variants/${{ matrix.fragment }}"
+          if [ "$LTO" = thin ]; then
+            scripts/config --file out/.config -d LTO_CLANG_FULL -e LTO_CLANG_THIN
+          fi
+          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
+          grep -E '^CONFIG_(KSU|KSU_SUSFS|LTO_CLANG_THIN|LTO_CLANG_FULL|CFI_CLANG|BBG)=' out/.config
 
-      # ============================================================
-      # 10. VERSION CHECK
-      # ============================================================
+      - name: Build ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          ccache -z
+          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+            CC="ccache clang" \
+            KCFLAGS=-D__ANDROID_COMMON_KERNEL__ \
+            -j"$(nproc)" Image 2>&1 | tee artifacts/kernel-build.log
+          ccache -s
+          grep -E "KernelSU-Next version|KernelSU-Next tag|SUSFS_VERSION" artifacts/kernel-build.log | sort -u || true
+
+      - name: Save ccache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-${{ matrix.target }}-${{ env.LTO }}-${{ github.sha }}
 
       - name: Upload build diagnostics
         if: always()
@@ -274,23 +165,15 @@ jobs:
           path: |
             artifacts/kernel-build.log
             artifacts/ksun-susfs-uapi5-build.json
+            out/.config
           if-no-files-found: ignore
-          compression-level: 1
           retention-days: 14
 
       - name: Package AnyKernel3
-        shell: bash
-        env:
-          TARGET: ${{ matrix.target }}
         run: |
-          set -euo pipefail
-          case "$TARGET" in
-            chickernel_ksun_susfs) variant=KSUN-SuSFS ;;
-            *) exit 1 ;;
-          esac
-          bash "$GITHUB_WORKSPACE/scripts/package-anykernel3.sh" \
-            "$HOME/ack/bazel-bin/common/$TARGET/Image" \
-            "$variant" "$GITHUB_WORKSPACE/artifacts"
+          bash scripts/package-anykernel3.sh \
+            "$GITHUB_WORKSPACE/out/arch/arm64/boot/Image" \
+            "${{ matrix.variant }}" "$GITHUB_WORKSPACE/artifacts"
 
       - name: Upload AnyKernel3
         uses: actions/upload-artifact@v4
@@ -304,74 +187,10 @@ jobs:
           compression-level: 0
           retention-days: 14
 
-      - name: Check KSU version and SuSFS
-        if: success()
-        shell: bash
-        run: |
-          cd "$HOME/ack"
-
-          echo "=== KernelSU / SuSFS version ==="
-
-          grep -rh \
-            "KernelSU-Next version\|SUSFS_VERSION" \
-            bazel-out/ 2>/dev/null \
-            | sort -u \
-            | head -30 || true
-
-      # ============================================================
-      # 11. CACHE STATISTICS
-      # ============================================================
-
-      - name: Cache statistics
-        if: always()
-        shell: bash
-        run: |
-          echo "=== Bazel cache size ==="
-
-          du -sh "$BAZEL_DISK_CACHE" 2>/dev/null || true
-
-          echo ""
-          echo "=== ccache statistics ==="
-
-          ccache --show-stats || true
-
-          echo ""
-          echo "=== Disk space ==="
-
-          df -h /
-
-      # ============================================================
-      # 12. UPLOAD KERNEL IMAGE
-      # ============================================================
-
       - name: Upload Image
-        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.target }}-Image
-          path: /home/runner/ack/bazel-bin/common/${{ matrix.target }}/Image
+          path: out/arch/arm64/boot/Image
           if-no-files-found: error
-          compression-level: 1
           retention-days: 14
-
-      # ============================================================
-      # 13. SAVE BAZEL CACHE
-      # ============================================================
-
-      - name: Save Bazel disk cache
-        if: success()
-        uses: actions/cache/save@v4
-        with:
-          path: ${{ env.BAZEL_DISK_CACHE }}
-          key: bazel-uapi5-v1-${{ runner.os }}-${{ matrix.target }}-${{ github.sha }}-${{ github.run_id }}
-
-      # ============================================================
-      # 14. SAVE CCACHE
-      # ============================================================
-
-      - name: Save ccache
-        if: success() && env.USE_CCACHE == '1'
-        uses: actions/cache/save@v4
-        with:
-          path: ${{ env.CCACHE_DIR }}
-          key: ccache-v1-${{ runner.os }}-${{ matrix.target }}-${{ github.sha }}-${{ github.run_id }}
