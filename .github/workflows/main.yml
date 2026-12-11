@@ -104,8 +104,10 @@ jobs:
           git -C Baseband-guard fetch -q --depth=1 "$url" "$sha"
           git -C Baseband-guard checkout -q FETCH_HEAD
           # Log-only: report blocked writes but allow them (needed to dd the SD card)
-          sed -i 's/^#define BB_ENFORCING 1$/#define BB_ENFORCING 0/' Baseband-guard/baseband_guard.c
-          grep -q '^#define BB_ENFORCING 0$' Baseband-guard/baseband_guard.c || { echo '::error::BB_ENFORCING not disabled'; exit 1; }
+          grep -rn 'define BB_ENFORCING' Baseband-guard || true
+          grep -rl 'define BB_ENFORCING' Baseband-guard | xargs -r sed -i -E 's/^([[:space:]]*#[[:space:]]*define[[:space:]]+BB_ENFORCING)[[:space:]]+1/\1 0/'
+          grep -rn 'define BB_ENFORCING' Baseband-guard
+          if grep -rqE 'define[[:space:]]+BB_ENFORCING[[:space:]]+1' Baseband-guard || ! grep -rqE 'define[[:space:]]+BB_ENFORCING[[:space:]]+0' Baseband-guard; then echo '::error::BB_ENFORCING not disabled'; exit 1; fi
 
       # Full history on purpose: KSU_VERSION = 30000 + commit count
       - name: Prepare KSUN+SuSFS UAPI 5
